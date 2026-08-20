@@ -1,13 +1,13 @@
 """
 Feature Extraction Pipeline for Hand Gesture Recognition.
-Transforms raw MediaPipe 3D landmark objects into translation-invariant,
-scale-invariant, and distance-augmented numerical feature vectors.
+Transforms 3D hand landmark coordinates into translation-invariant,
+scale-invariant, and distance-augmented numerical feature vectors (Dimension: 73).
 """
 import numpy as np
 
 class HandFeatureExtractor:
     def __init__(self):
-        # Key MediaPipe landmark indices
+        # Key landmark indices
         self.WRIST = 0
         self.THUMB_TIP = 4
         self.INDEX_MCP = 5
@@ -19,43 +19,42 @@ class HandFeatureExtractor:
 
     def extract_features(self, landmarks) -> np.ndarray:
         """
-        Extracts 73 invariant features from MediaPipe landmarks.
-        Input: MediaPipe NormalizedLandmarkList (21 points)
+        Input: List of 21 landmarks (each having .x, .y, .z attributes)
         Output: 1D NumPy array of shape (73,)
         """
         # Convert landmarks to raw array: shape (21, 3)
-        raw_coords = np.array([[lm.x, lm.y, lm.z] for lm in landmarks.landmark], dtype=np.float32)
+        raw_coords = np.array([[lm.x, lm.y, lm.z] for lm in landmarks], dtype=np.float32)
 
-        # 1. Translation Invariance: Shift all coordinates relative to Wrist (origin)
+        # 1. Translation Invariance: Center coordinates relative to Wrist (index 0)
         wrist_coord = raw_coords[self.WRIST]
         relative_coords = raw_coords - wrist_coord
 
-        # 2. Scale Invariance: Divide by distance between Wrist (0) and Middle MCP (9)
+        # 2. Scale Invariance: Normalize by distance between Wrist (0) and Middle MCP (9)
         scale_ref = np.linalg.norm(raw_coords[self.MIDDLE_MCP] - wrist_coord)
         if scale_ref < 1e-6:
-            scale_ref = 1.0  # Prevent divide-by-zero errors
+            scale_ref = 1.0  # Prevent division by zero
 
         normalized_coords = relative_coords / scale_ref
         coord_features = normalized_coords.flatten()  # 21 * 3 = 63 features
 
-        # 3. Explicit Euclidean Distances (10 features)
+        # 3. Explicit Euclidean Distance Features (10 features)
         dist_features = [
-            # Fingertip curling (distances to wrist)
+            # Fingertip curling (distance to wrist)
             np.linalg.norm(normalized_coords[self.THUMB_TIP] - normalized_coords[self.WRIST]),
             np.linalg.norm(normalized_coords[self.INDEX_TIP] - normalized_coords[self.WRIST]),
             np.linalg.norm(normalized_coords[self.MIDDLE_TIP] - normalized_coords[self.WRIST]),
             np.linalg.norm(normalized_coords[self.RING_TIP] - normalized_coords[self.WRIST]),
             np.linalg.norm(normalized_coords[self.PINKY_TIP] - normalized_coords[self.WRIST]),
 
-            # Pinch & Grasp relationships (distances from thumb tip to other tips)
+            # Pinch & precision grip (thumb tip to other fingertips)
             np.linalg.norm(normalized_coords[self.THUMB_TIP] - normalized_coords[self.INDEX_TIP]),
             np.linalg.norm(normalized_coords[self.THUMB_TIP] - normalized_coords[self.MIDDLE_TIP]),
             np.linalg.norm(normalized_coords[self.THUMB_TIP] - normalized_coords[self.RING_TIP]),
             np.linalg.norm(normalized_coords[self.THUMB_TIP] - normalized_coords[self.PINKY_TIP]),
 
-            # Finger spread relationship
+            # Finger spread
             np.linalg.norm(normalized_coords[self.INDEX_TIP] - normalized_coords[self.MIDDLE_TIP]),
         ]
 
-        # Concatenate 63 coordinates + 10 distances = 73 dimensions
+        # Concatenate 63 coords + 10 distances = 73 dimensions
         return np.hstack([coord_features, np.array(dist_features, dtype=np.float32)])
