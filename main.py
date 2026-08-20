@@ -1,6 +1,6 @@
 """
 Main Execution Script for Intelligent Prosthetic Hand Control System.
-Compatible with MediaPipe 1.0+ Tasks Vision API.
+Integrates computer vision, intent prediction, serial dispatch, and live 2D hand visualization.
 """
 import cv2
 import time
@@ -16,20 +16,19 @@ import config
 from feature_extraction import HandFeatureExtractor
 from intent_engine import IntentPredictor
 from serial_controller import ArduinoSerialController
+from visualizer import ProstheticVisualizer
 
-# Skeletal connections for hand landmark rendering
 HAND_CONNECTIONS = [
-    (0, 1), (1, 2), (2, 3), (3, 4),        # Thumb
-    (0, 5), (5, 6), (6, 7), (7, 8),        # Index
-    (5, 9), (9, 10), (10, 11), (11, 12),   # Middle
-    (9, 13), (13, 14), (14, 15), (15, 16), # Ring
-    (13, 17), (17, 18), (18, 19), (19, 20),# Pinky
-    (0, 17)                                # Palm base
+    (0, 1), (1, 2), (2, 3), (3, 4),
+    (0, 5), (5, 6), (6, 7), (7, 8),
+    (5, 9), (9, 10), (10, 11), (11, 12),
+    (9, 13), (13, 14), (14, 15), (15, 16),
+    (13, 17), (17, 18), (18, 19), (19, 20),
+    (0, 17)
 ]
 
 
 def ensure_model_asset():
-    """Downloads Google's official Hand Landmarker task bundle if not present."""
     model_path = os.path.join(config.MODEL_DIR, "hand_landmarker.task")
     if not os.path.exists(model_path):
         print("[MediaPipe] Downloading hand_landmarker.task asset...")
@@ -40,10 +39,8 @@ def ensure_model_asset():
 
 
 def draw_hand_mesh(frame, landmarks):
-    """Draws hand joints and skeletal connections onto OpenCV frame."""
     h, w, _ = frame.shape
     pixel_points = []
-
     for lm in landmarks:
         cx, cy = int(lm.x * w), int(lm.y * h)
         pixel_points.append((cx, cy))
@@ -54,9 +51,7 @@ def draw_hand_mesh(frame, landmarks):
 
 
 def draw_hud(frame, current_gesture, confidence, velocity, tx_status, fps):
-    """Renders real-time telemetry diagnostics overlay."""
     h, w, _ = frame.shape
-    
     overlay = frame.copy()
     cv2.rectangle(overlay, (0, 0), (w, 85), (20, 20, 20), -1)
     cv2.addWeighted(overlay, 0.7, frame, 0.3, 0, frame)
@@ -71,7 +66,6 @@ def draw_hud(frame, current_gesture, confidence, velocity, tx_status, fps):
     hw_color = (0, 255, 0) if "SENT" in tx_status or "ONLINE" in tx_status else (150, 150, 150)
     cv2.putText(frame, f"STATUS: {tx_status}", (w - 260, 30), cv2.FONT_HERSHEY_SIMPLEX, 0.55, hw_color, 2)
     
-    # Progress bar
     bar_x, bar_y, bar_w, bar_h = 15, 70, 200, 8
     cv2.rectangle(frame, (bar_x, bar_y), (bar_x + bar_w, bar_y + bar_h), (60, 60, 60), -1)
     fill_w = int(bar_w * min(max(confidence, 0.0), 1.0))
@@ -87,7 +81,6 @@ def main():
     model = joblib.load(config.MODEL_PATH)
     scaler = joblib.load(config.SCALER_PATH)
 
-    # Initialize MediaPipe Tasks Landmarker
     model_asset_path = ensure_model_asset()
     base_options = mp_python.BaseOptions(model_asset_path=model_asset_path)
     options = mp_vision.HandLandmarkerOptions(
@@ -111,6 +104,7 @@ def main():
         baud_rate=config.BAUD_RATE,
         enabled=config.ENABLE_SERIAL
     )
+    hand_visualizer = ProstheticVisualizer(width=340, height=config.FRAME_HEIGHT)
 
     cap = cv2.VideoCapture(config.CAMERA_INDEX)
     cap.set(cv2.CAP_PROP_FRAME_WIDTH, config.FRAME_WIDTH)
@@ -119,7 +113,7 @@ def main():
     prev_time = time.time()
     tx_status = "IDLE"
 
-    print("[System] Real-time pipeline active. Press 'q' to quit, 'e' for emergency stop.")
+    print("[System] Perception pipeline active with 2D Hand Visualizer. Press 'q' to quit.")
 
     while cap.isOpened():
         success, frame = cap.read()
@@ -133,7 +127,6 @@ def main():
         frame = cv2.flip(frame, 1)
         rgb_frame = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
         
-        # Wrap frame in MediaPipe Image format
         mp_image = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb_frame)
         detection_result = detector.detect(mp_image)
 
@@ -145,18 +138,15 @@ def main():
             hand_lms = detection_result.hand_landmarks[0]
             draw_hand_mesh(frame, hand_lms)
 
-            # 1. Feature extraction (73D)
             features = extractor.extract_features(hand_lms)
-
-            # 2. Intent decoding
             decision = intent_engine.process_frame(features)
             class_id = decision["class_id"]
             confidence = decision["confidence"]
             velocity = decision["feature_velocity"]
             gesture_name = config.GESTURE_LABELS.get(class_id, "UNKNOWN")
 
-            # 3. Hardware dispatch
             if decision["intent_triggered"]:
+                hand_visualizer.set_target_gesture(gesture_name)
                 dispatched = serial_manager.send_command(
                     gesture_name, 
                     debounce_sec=config.DEBOUNCE_TIME_SEC
@@ -169,13 +159,19 @@ def main():
             tx_status = "STANDBY"
 
         draw_hud(frame, gesture_name, confidence, velocity, tx_status, fps)
-        cv2.imshow("Intelligent Prosthetic Hand Control", frame)
+        
+        # Render visualizer canvas and concatenate side-by-side
+        sim_canvas = hand_visualizer.render()
+        combined_view = np.hstack((frame, sim_canvas))
+
+        cv2.imshow("Intelligent Prosthetic Hand Control & Articulation", combined_view)
 
         key = cv2.waitKey(1) & 0xFF
         if key == ord('q'):
             break
         elif key == ord('e'):
             serial_manager.send_command("STOP", debounce_sec=0.0)
+            hand_visualizer.set_target_gesture("STOP")
             tx_status = "EMERGENCY STOP"
 
     cap.release()
